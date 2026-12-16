@@ -201,7 +201,8 @@
       side: { weeks: {} },
       sideDoneTotal: 0,
       seenLevel: 1, seenTier: 1, seenTitles: [],
-      journey: freshJourney(), side2: true
+      journey: freshJourney(), side2: true,
+      syncApplied: {}, syncCounts: {}
     };
   }
   function cleanGains(g) {
@@ -219,7 +220,10 @@
       return { id: a.id, name: a.name.slice(0, 60), gains: cleanGains(a.gains), order: isFinite(a.order) ? a.order : i, archived: !!a.archived };
     });
     st.logs = o.logs.filter(function (l) { return l && typeof l.id === "string" && typeof l.actionId === "string" && isFinite(l.ts); }).map(function (l) {
-      return { id: l.id, actionId: l.actionId, name: String(l.name || ""), day: dayKeyOf(l.ts), ts: l.ts, gains: cleanGains(l.gains) };
+      var lg = { id: l.id, actionId: l.actionId, name: String(l.name || ""), day: dayKeyOf(l.ts), ts: l.ts, gains: cleanGains(l.gains) };
+        if (l.sync) { lg.sync = true; if (typeof l.syncId === "string") lg.syncId = l.syncId; if (typeof l.source === "string") lg.source = l.source.slice(0, 60);
+          if (typeof l.day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(l.day)) lg.day = l.day; }
+        return lg;
     });
     st.titles = (o.titles && typeof o.titles === "object") ? o.titles : {};
     st.activeTitle = typeof o.activeTitle === "string" ? o.activeTitle : null;
@@ -236,6 +240,8 @@
     st.journey = cleanJourney(o.journey);
     st.v = 2;
     st.side2 = (Number(o.v) >= 2) ? o.side2 !== false : true;
+    st.syncApplied = (o.syncApplied && typeof o.syncApplied === "object" && !Array.isArray(o.syncApplied)) ? o.syncApplied : {};
+    st.syncCounts = (o.syncCounts && typeof o.syncCounts === "object" && !Array.isArray(o.syncCounts)) ? o.syncCounts : {};
     return st;
   }
   function load() {
@@ -1173,7 +1179,7 @@
       todays.length ? h("ul", { class: "loglist" }, todays.map(function (l) {
         return h("li", {}, [
           h("span", { class: "lt", text: fmtTime(l.ts) }),
-          h("span", { class: "ln", text: l.name }),
+          h("span", { class: "ln" }, [l.name, l.sync ? h("span", { class: "synctag", title: l.source ? "Synced from " + l.source : "Synced", text: "sync" }) : null]),
           h("span", { class: "lg", text: gainsText(l.gains) }),
           h("button", { class: "mini danger", type: "button", "aria-label": "Undo " + l.name, onclick: function () { removeLog(l.id); } }, ["✕"])
         ]);
@@ -1384,7 +1390,7 @@
       })(),
       h("p", { class: "muted small", text: "A day runs 4:00 AM to 4:00 AM Eastern. Stats with no XP for 7 days start losing 2% of their level progress per day (never a level)." })
     ]);
-    return [list, name, renderBackup()];
+    return [list, name, renderSync(), renderBackup()];
   }
 
   function renderActionForm() {
@@ -1605,6 +1611,131 @@
     }
   }
 
+
+  /* ---------------- auto-sync from encrypted bot feed ---------------- */
+  var SYNC_PASS_KEY = "gamify.sync.pass";
+  var SYNC_STATUS_KEY = "gamify.sync.status";
+  var SYNC_ITER = 250000;
+  function syncPass() { try { return localStorage.getItem(SYNC_PASS_KEY) || ""; } catch (e) { return ""; } }
+  function syncStatus() { try { return JSON.parse(localStorage.getItem(SYNC_STATUS_KEY) || "null"); } catch (e) { return null; } }
+  function setSyncStatus(ok, msg) { try { localStorage.setItem(SYNC_STATUS_KEY, JSON.stringify({ at: Date.now(), ok: ok, msg: msg })); } catch (e) {} }
+  function b64bytes(s) { var bin = atob(s), out = new Uint8Array(bin.length); for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; }
+
+  function decryptFeed(obj, pass) {
+    if (!obj || obj.v !== 1 || !obj.salt || !obj.iv || !obj.ct) return Promise.reject(new Error("bad-file"));
+    var enc = new TextEncoder();
+    return crypto.subtle.importKey("raw", enc.encode(pass), "PBKDF2", false, ["deriveKey"]).then(function (base) {
+      return crypto.subtle.deriveKey({ name: "PBKDF2", salt: b64bytes(obj.salt), iterations: SYNC_ITER, hash: "SHA-256" }, base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+    }).then(function (key) {
+      return crypto.subtle.decrypt({ name: "AES-GCM", iv: b64bytes(obj.iv) }, key, b64bytes(obj.ct));
+    }).then(function (buf) {
+      var list = JSON.parse(new TextDecoder().decode(buf));
+      if (!Array.isArray(list)) throw new Error("bad-file");
+      return list;
+    });
+  }
+
+  /* noon ET-ish timestamp inside game day d (safe from the 4 AM boundary and DST shifts) */
+  function tsForDay(d) { return Date.parse(d + "T12:00:00-05:00"); }
+
+  /* Merge feed entries into the log. Rules:
+     - each entry id is applied at most once (S.syncApplied)
+     - per actionId + game day: total logs become max(existing logs, synced count); never summed on top of manual logs */
+  function applySyncEntries(list) {
+    var before = snapshot();
+    if (!S.syncApplied || typeof S.syncApplied !== "object") S.syncApplied = {};
+    var fresh = [];
+    list.forEach(function (e) {
+      if (!e || typeof e.id !== "string" || typeof e.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(e.date) || typeof e.actionId !== "string") return;
+      if (S.syncApplied[e.id]) return;
+      fresh.push(e);
+    });
+    fresh.sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+    var added = 0;
+    fresh.forEach(function (e) {
+      S.syncApplied[e.id] = e.date;
+      var a = S.actions.filter(function (x) { return x.id === e.actionId; })[0];
+      if (!a) return;
+      var count = Math.round(Number(e.count)); if (!isFinite(count) || count < 1) count = 1;
+      /* synced count for this action/day = max over applied entries (same id replaced earlier; different ids: sum) */
+      var syncedTotal = 0;
+      /* synced count for an action/day = largest count reported by any entry (bots reporting the same action don't stack) */
+      (S.syncCounts = S.syncCounts || {})[e.date + "|" + e.actionId] = Math.max(S.syncCounts[e.date + "|" + e.actionId] || 0, count);
+      syncedTotal = S.syncCounts[e.date + "|" + e.actionId];
+      var existing = S.logs.filter(function (l) { return l.actionId === e.actionId && l.day === e.date; }).length;
+      var need = syncedTotal - existing;
+      for (var k = 0; k < need; k++) {
+        compute();
+        var bonus = gearBonus(), hb = G.harmonyBonus || 0, gains = {};
+        STAT_IDS.forEach(function (s) { if (a.gains[s] > 0) gains[s] = Math.round(a.gains[s] * (1 + hb) * (1 + bonus[s]) * 10) / 10; });
+        var ts = tsForDay(e.date);
+        var la = e.loggedAt ? Date.parse(e.loggedAt) : NaN;
+        if (isFinite(la) && dayKeyOf(la) === e.date) ts = la;
+        S.logs.push({ id: uid("s"), actionId: a.id, name: a.name, day: e.date, ts: ts, gains: gains, sync: true, syncId: e.id, source: typeof e.source === "string" ? e.source.slice(0, 60) : "" });
+        added++;
+      }
+    });
+    /* prune applied ids older than 90 days */
+    var cutoff = addDays(today(), -90);
+    Object.keys(S.syncApplied).forEach(function (id) { if (S.syncApplied[id] < cutoff) delete S.syncApplied[id]; });
+    if (S.syncCounts) Object.keys(S.syncCounts).forEach(function (key) { if (key.split("|")[0] < cutoff) delete S.syncCounts[key]; });
+    save();
+    compute();
+    return { added: added, processed: fresh.length, before: before };
+  }
+
+  var syncBusy = false;
+  function runSync(manual) {
+    var pass = syncPass();
+    if (!pass) { if (manual) toast("Enter the sync passphrase first."); return Promise.resolve(); }
+    if (syncBusy) return Promise.resolve();
+    if (!window.crypto || !crypto.subtle) { setSyncStatus(false, "Encryption not available in this browser."); return Promise.resolve(); }
+    syncBusy = true;
+    return fetch("sync.enc.json?t=" + Date.now(), { cache: "no-store" }).then(function (res) {
+      if (res.status === 404) throw new Error("nofile");
+      if (!res.ok) throw new Error("http");
+      return res.json();
+    }).then(function (obj) {
+      return decryptFeed(obj, pass).catch(function () { throw new Error("pass"); });
+    }).then(function (list) {
+      var r = applySyncEntries(list);
+      setSyncStatus(true, "OK · " + list.length + " in feed");
+      syncBusy = false;
+      if (r.added > 0) {
+        render();
+        toast("Synced " + r.added + " action" + (r.added === 1 ? "" : "s") + " from your bots", 3000);
+        afterChange(r.before);
+      } else {
+        if (manual) { render(); toast("Up to date. Nothing new to sync."); }
+        else if (view === "edit") render();
+      }
+    }).catch(function (err) {
+      syncBusy = false;
+      var msg = err && err.message === "pass" ? "Wrong passphrase (or the feed can't be read). Nothing changed."
+        : err && err.message === "nofile" ? "No sync file published yet."
+        : "Could not reach the sync file (offline?).";
+      setSyncStatus(false, msg);
+      if (manual || (err && err.message === "pass")) toast(msg, 3200);
+      if (view === "edit") render();
+    });
+  }
+
+  function renderSync() {
+    var st = syncStatus();
+    var inp = h("input", { type: "password", value: syncPass(), placeholder: "Sync passphrase", autocomplete: "off", "aria-label": "Sync passphrase" });
+    var statusTxt = st ? "Last sync: " + fmtDay(dayKeyOf(st.at)) + " " + fmtTime(st.at) + " · " + st.msg : "Not synced yet on this device.";
+    return h("section", { class: "win", id: "autosync" }, [
+      h("h2", { class: "wtitle", text: "Auto-sync" }),
+      h("p", { class: "muted small", text: "Pulls actions your bots logged, from an encrypted file. The passphrase stays on this phone." }),
+      inp,
+      h("div", { class: "row" }, [
+        h("button", { class: "btn sm", type: "button", onclick: function () { var v = inp.value; try { if (v) localStorage.setItem(SYNC_PASS_KEY, v); else localStorage.removeItem(SYNC_PASS_KEY); } catch (e) {} toast(v ? "Passphrase saved" : "Passphrase cleared"); render(); } }, ["Save passphrase"]),
+        h("button", { class: "btn sm pri", type: "button", onclick: function () { if (inp.value !== syncPass()) { try { if (inp.value) localStorage.setItem(SYNC_PASS_KEY, inp.value); } catch (e) {} } runSync(true); } }, ["Sync now"])
+      ]),
+      h("p", { class: "small " + (st && !st.ok ? "syncbad" : "muted"), id: "syncstatus", text: statusTxt })
+    ]);
+  }
+
   /* ---------------- boot ---------------- */
   S = load();
   render();
@@ -1614,6 +1745,8 @@
   })();
   /* if the app was closed when a level-up happened elsewhere? nothing; just sync seen */
   if (G.hero.level !== S.seenLevel || G.tier.tier !== S.seenTier) { S.seenLevel = G.hero.level; S.seenTier = G.tier.tier; save(); }
+
+  setTimeout(function () { runSync(false); }, 300);
 
   var lastDay = G.today;
   function checkDay() { if (today() !== lastDay) { lastDay = today(); render(); } }

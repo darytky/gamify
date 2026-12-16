@@ -132,7 +132,7 @@ tr.weak td{color:#d9b3ff}
 .editrow.arch{opacity:.5}
 .ebtns{display:flex;gap:4px}
 .editrow .ag{font-size:13px;color:var(--cyan);white-space:pre}
-input[type=text],input[type=number],textarea{background:#05071f;border:2px solid #6c79b8;border-radius:6px;min-height:46px;padding:6px 10px;width:100%;font-size:18px}
+input[type=text],input[type=password],input[type=number],textarea{background:#05071f;border:2px solid #6c79b8;border-radius:6px;min-height:46px;padding:6px 10px;width:100%;font-size:18px}
 .gains{display:grid;gap:6px}
 .gainrow{display:grid;grid-template-columns:70px 1fr 90px;gap:8px;align-items:center}
 .gainrow input{text-align:center}
@@ -190,3 +190,5 @@ textarea{font-size:13px;min-height:110px}
 .scene .dhead{text-align:left}
 .scene-text{font-size:19px;line-height:1.35;min-height:80px}
 .scene-next{position:absolute;right:14px;bottom:8px;color:var(--gold);animation:bob 1s steps(2,end) infinite}
+.synctag{display:inline-block;margin-left:6px;font-size:11px;color:#6fd3ff;border:1px solid #3f7fbf;border-radius:4px;padding:0 4px;vertical-align:middle}
+.syncbad{color:var(--danger)}
