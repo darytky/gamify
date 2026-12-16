@@ -1,4 +1,4 @@
-const CACHE = "gamify-v1";
+const CACHE = "gamify-v2";
 const SHELL = ["./", "index.html", "style.css", "app.js", "manifest.json", "fonts/pixelify.ttf", "icons/icon-192.png", "icons/icon-512.png", "icons/apple-touch-icon.png"];
 self.addEventListener("install", (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener("activate", (e) => {

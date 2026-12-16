@@ -171,3 +171,22 @@ textarea{font-size:13px;min-height:110px}
 .spritebox .sprite{width:120px;height:130px}
 .spritebox.small .sprite{width:90px;height:98px}
 .lusprite .sprite{width:150px;height:162px}
+.tabs{grid-template-columns:repeat(6,1fr);gap:4px}
+.tab{font-size:14px}
+.mapbox{position:relative;border:2px solid var(--edge);border-radius:6px;overflow:hidden}
+.map{display:block;width:100%;height:auto;image-rendering:pixelated}
+.maphero{transition:transform .6s steps(6,end)}
+.map text{font-family:"Pixelify","Courier New",monospace}
+.bar.hp{height:14px;border-color:#ffb3b3}
+.chapters{display:grid;gap:10px}
+.region{border:2px solid #3a4690;border-radius:8px;padding:8px}
+.region.locked{opacity:.55}
+.rname{color:var(--cyan);margin-bottom:4px}
+.clist{display:grid;gap:4px;margin-bottom:4px}
+.chap{display:flex;justify-content:space-between;align-items:center;min-height:42px;border:2px solid #2c3778;background:rgba(8,12,50,.6);border-radius:6px;padding:4px 10px;text-align:left}
+.chap.locked{opacity:.6}
+.sceneov{align-items:flex-end!important;padding-bottom:calc(24px + env(safe-area-inset-bottom))!important}
+.scene{text-align:left;cursor:pointer;min-height:150px;position:relative}
+.scene .dhead{text-align:left}
+.scene-text{font-size:19px;line-height:1.35;min-height:80px}
+.scene-next{position:absolute;right:14px;bottom:8px;color:var(--gold);animation:bob 1s steps(2,end) infinite}

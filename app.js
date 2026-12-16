@@ -129,7 +129,21 @@
     { id: "sq_sidebiz2", name: "Work on income/side-business twice", actions: ["sidebiz"], metric: "count", target: 2 },
     { id: "sq_cal4", name: "Hit calorie target on 4 days", actions: ["calories"], metric: "days", target: 4 }
   ];
-  function sideDef(id) { for (var i = 0; i < SIDE_POOL.length; i++) if (SIDE_POOL[i].id === id) return SIDE_POOL[i]; return null; }
+  /* v2 side quests: progress = XP gained in that stat this week, from ANY action (custom ones too). */
+  var SIDE_POOL_V2 = [
+    { id: "sx_str60", name: "Gain 60 STR XP this week", stat: "STR", target: 60 },
+    { id: "sx_vit60", name: "Gain 60 VIT XP this week", stat: "VIT", target: 60 },
+    { id: "sx_int60", name: "Gain 60 INT XP this week", stat: "INT", target: 60 },
+    { id: "sx_dis60", name: "Gain 60 DIS XP this week", stat: "DIS", target: 60 },
+    { id: "sx_wealth40", name: "Gain 40 WEALTH XP this week", stat: "WEALTH", target: 40 },
+    { id: "sx_cha40", name: "Gain 40 CHA XP this week", stat: "CHA", target: 40 },
+    { id: "sx_int100", name: "Gain 100 INT XP this week", stat: "INT", target: 100 },
+    { id: "sx_str100", name: "Gain 100 STR XP this week", stat: "STR", target: 100 },
+    { id: "sx_vit100", name: "Gain 100 VIT XP this week", stat: "VIT", target: 100 },
+    { id: "sx_dis90", name: "Gain 90 DIS XP this week", stat: "DIS", target: 90 }
+  ];
+  function sideDef(id) {
+    for (var j = 0; j < SIDE_POOL_V2.length; j++) if (SIDE_POOL_V2[j].id === id) return SIDE_POOL_V2[j]; for (var i = 0; i < SIDE_POOL.length; i++) if (SIDE_POOL[i].id === id) return SIDE_POOL[i]; return null; }
 
   /* ---------------- dates (4 AM America/New_York rollover) ---------------- */
   var fmtDT = null;
@@ -179,14 +193,15 @@
   function uid(prefix) { return prefix + "_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function freshState() {
     return {
-      app: APP_ID, v: 1, heroName: "Danny",
+      app: APP_ID, v: 2, heroName: "Danny",
       actions: starterActions().map(function (a, i) { return { id: a.id, name: a.name, gains: a.gains, order: i, archived: false }; }),
       logs: [],
       titles: {}, activeTitle: null,
       inventory: [], equip: { weapon: null, armor: null, helm: null, accessory: null },
       side: { weeks: {} },
       sideDoneTotal: 0,
-      seenLevel: 1, seenTier: 1, seenTitles: []
+      seenLevel: 1, seenTier: 1, seenTitles: [],
+      journey: freshJourney(), side2: true
     };
   }
   function cleanGains(g) {
@@ -216,10 +231,32 @@
     st.seenLevel = isFinite(o.seenLevel) ? o.seenLevel : 1;
     st.seenTier = isFinite(o.seenTier) ? o.seenTier : 1;
     st.seenTitles = Array.isArray(o.seenTitles) ? o.seenTitles : [];
+    /* v1 -> v2 migration: keep everything, add journey. v1 side quests stay as they were for
+       weeks already started; new weeks use stat-XP quests that count custom actions. */
+    st.journey = cleanJourney(o.journey);
+    st.v = 2;
+    st.side2 = (Number(o.v) >= 2) ? o.side2 !== false : true;
     return st;
   }
   function load() {
-    try { var raw = localStorage.getItem(KEY); if (raw) { var n = normalize(JSON.parse(raw)); if (n) return n; } } catch (e) {}
+    var raw = null;
+    try { raw = localStorage.getItem(KEY); } catch (e) {}
+    if (raw) {
+      try {
+        var o = JSON.parse(raw);
+        var n = normalize(o);
+        if (n) {
+          if (!(Number(o.v) >= 2)) {
+            /* keep an untouched copy of the v1 save before upgrading */
+            try { if (!localStorage.getItem(KEY + ".bak-v1")) localStorage.setItem(KEY + ".bak-v1", raw); } catch (e) {}
+            try { localStorage.setItem(KEY, JSON.stringify(n)); } catch (e) {}
+          }
+          return n;
+        }
+      } catch (e) {}
+      /* unreadable save: never overwrite it with a fresh state automatically */
+      try { if (!localStorage.getItem(KEY + ".unreadable")) localStorage.setItem(KEY + ".unreadable", raw); } catch (e) {}
+    }
     return freshState();
   }
   function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) { toast("Could not save. Storage may be full."); } }
@@ -315,19 +352,273 @@
   function hashStr(s) { var h = 2166136261; for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
   function rng(seed) { var a = seed >>> 0; return function () { a |= 0; a = a + 0x6D2B79F5 | 0; var t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 
+
+  /* ================= JOURNEY: the northern coast =================
+     Original world. Distance along the path = total XP. Each region ends at a guardian.
+     Journey progress is stored in S.journey and is independent of drain, so a stat drain never
+     pushes the hero backwards or un-beats a guardian.
+     Open for a future turn-based battle mode: each region lists "foes" (map monsters) and each
+     stat is meant to double as a battle attribute (STR attack, VIT HP, INT magic, DIS defense,
+     WEALTH gold, CHA charm). Not built yet. */
+  var REGIONS = [
+    { id: "gullwick", name: "Gullwick", sub: "Fishing village", start: 0, bossAt: 600, hp: 600, boss: "Old Brakka, the Reefback",
+      foes: ["Kelp Crawler", "Gull Thief"],
+      chapters: [
+        { at: 0, title: "The Borrowed Oar", lines: [
+          "Gullwick smells of salt, tar and smoked herring.",
+          "Maren: \"You've patched every boat in this harbor, {hero}, but never sailed one of your own.\"",
+          "{hero}: \"Then I'll earn one. And a trading charter to go with it.\"",
+          "Maren: \"Big words. The Harbor Guild doesn't hand charters to dreamers. Start with the tide.\"" ] },
+        { at: 200, title: "Nets and Ledgers", lines: [
+          "Old Pell spreads a torn net across the dock.",
+          "Pell: \"Every knot you fix is a coin you don't lose. That's the first law of trade.\"",
+          "Pell hands over a water-stained ledger. \"Write down what you earn. All of it.\"" ] },
+        { at: 400, title: "The Tide Bell", lines: [
+          "At dusk the tide bell rings on its own, and the gulls go silent.",
+          "Something vast turns beneath the harbor mouth. The boats knock against the pilings.",
+          "Maren: \"Old Brakka's awake. Nothing leaves Gullwick until someone faces the Reefback.\"" ] }
+      ] },
+    { id: "pines", name: "Tarrow Pines", sub: "Pine forest", start: 600, bossAt: 1500, hp: 900, boss: "Moss-Crowned Warden",
+      foes: ["Pine Sprite", "Thorn Boar"],
+      chapters: [
+        { at: 600, title: "Under the Pines", lines: [
+          "The road north climbs into pines so tall the sky becomes a thin blue thread.",
+          "Resin and cold earth. Somewhere a woodpecker keeps time.",
+          "{hero}: \"Gullwick is behind me. The charter is still ahead.\"" ] },
+        { at: 900, title: "The Tar Camp", lines: [
+          "A tar-burner's camp smokes between the trunks.",
+          "Sella: \"Good hulls start as good timber. Help me haul, and I'll mark the straightest pine for your keel.\"",
+          "By nightfall a keel-pine lies trimmed and ready." ] },
+        { at: 1250, title: "Roots Across the Road", lines: [
+          "The path ahead twists shut. Roots rise like knuckles from the moss.",
+          "A figure of bark and lichen opens two slow green eyes.",
+          "Warden: \"The forest does not open for the hurried. Show me you can keep going when it's hard.\"" ] }
+      ] },
+    { id: "harbor", name: "Saltreach", sub: "Harbor city", start: 1500, bossAt: 2800, hp: 1200, boss: "The Gilded Warden of the Scales",
+      foes: ["Dock Rat", "Smuggler's Shade"],
+      chapters: [
+        { at: 1500, title: "Saltreach", lines: [
+          "Saltreach rises from the water in slate roofs and painted shutters.",
+          "Masts crowd the quay like a winter forest. Somewhere a bell calls the market open." ] },
+        { at: 1900, title: "The Shipwright's Yard", lines: [
+          "Master Corran runs a hand along a half-built hull.",
+          "Corran: \"Your keel-pine is good. A ship is labor, though, and labor is coin.\"",
+          "Corran: \"Bring me proof you can keep a ledger in the black, and I'll lay your planks.\"" ] },
+        { at: 2300, title: "The Guild Hall", lines: [
+          "The Harbor Guild hall is all brass rails and quiet voices.",
+          "Clerk: \"A trading charter needs a sponsor, a ship and a record. You have one of the three.\"",
+          "{hero}: \"Then I'll earn the other two.\"" ] },
+        { at: 2600, title: "Scales at the Gate", lines: [
+          "At the north gate stands a brass figure with a balance in each hand.",
+          "Warden: \"Every trader who leaves Saltreach is weighed. Show me your worth, and be quick about it.\"" ] }
+      ] },
+    { id: "pass", name: "Kestrel Pass", sub: "Mountain pass", start: 2800, bossAt: 4400, hp: 1500, boss: "Skarn the Stoneback",
+      foes: ["Rock Goat", "Cliff Harpy"],
+      chapters: [
+        { at: 2800, title: "The Climb Begins", lines: [
+          "Past Saltreach the road turns to switchbacks. Wind tugs at every strap.",
+          "Kestrels hang over the drop, perfectly still." ] },
+        { at: 3300, title: "The Rope Bridge", lines: [
+          "A rope bridge sways over a gorge, one plank missing.",
+          "Guide Ansel: \"Step where I step. Slowly is still forward.\"",
+          "On the far side Ansel nods. \"Most turn back here.\"" ] },
+        { at: 3850, title: "Cairns in the Snow", lines: [
+          "Stone cairns mark the way where the path disappears under early snow.",
+          "Ansel: \"Someone stacked these for travelers they'd never meet. Remember that when you trade up north.\"" ] },
+        { at: 4200, title: "The Pass Closes", lines: [
+          "At the top of the pass, boulders grind together into a shape like a sleeping giant.",
+          "Skarn: \"The mountain keeps what it catches. Move me, or winter here.\"" ] }
+      ] },
+    { id: "frozen", name: "Hollowfrost", sub: "Frozen north", start: 4400, bossAt: 6400, hp: 1800, boss: "The Rime Sovereign",
+      foes: ["Frost Wolf", "Ice Wisp"],
+      chapters: [
+        { at: 4400, title: "Hollowfrost", lines: [
+          "Beyond the pass the world turns white and blue.",
+          "Breath hangs in the air. The sea, far below, is locked in ice along the shore." ] },
+        { at: 4900, title: "The Ice Market", lines: [
+          "Traders from the north gather in a hall carved from glacier ice.",
+          "Trader Ysolde: \"We trade furs and lamp oil for salt and grain. A charter from the south would open every stall here.\"",
+          "{hero}: \"Then I'll bring one.\"" ] },
+        { at: 5500, title: "The Frozen Fleet", lines: [
+          "Hulls of old ships jut from the ice, frozen mid-voyage.",
+          "Ysolde: \"They waited for spring and spring never came. Don't wait. Keep moving.\"" ] },
+        { at: 6100, title: "A Crown of Ice", lines: [
+          "The northern lights fold down out of the sky and settle on a throne of ice.",
+          "Sovereign: \"Cross my frost with a warm heart, or not at all.\"" ] }
+      ] },
+    { id: "citadel", name: "Lanternwatch", sub: "Lighthouse citadel", start: 6400, bossAt: 8800, hp: 2200, boss: "The Keeper's Shadow",
+      foes: ["Storm Gull", "Lantern Moth"],
+      chapters: [
+        { at: 6400, title: "The Light on the Headland", lines: [
+          "On the last headland stands Lanternwatch, a lighthouse citadel above the northern sea.",
+          "Its lamp turns slowly, sweeping the dark water." ] },
+        { at: 7100, title: "The Charter Room", lines: [
+          "Inside, the Charter Room holds the seals of every licensed trader on the coast.",
+          "Archivist: \"Your ship is built. Your record is written. One trial remains, and it is not mine to give.\"" ] },
+        { at: 7800, title: "Storm on the Point", lines: [
+          "A storm rolls in from the north. The lamp flickers.",
+          "The Keeper's own shadow stretches long across the stair and does not move with the light." ] },
+        { at: 8500, title: "The Last Stair", lines: [
+          "At the top of the stair, the shadow waits beside the lamp.",
+          "Shadow: \"Every keeper faces what follows them. Light the lamp, and the charter is yours.\"" ] }
+      ] }
+  ];
+  var FINALE_XP = 8800;
+  var JOURNEY_END_XP = 9600;
+
+  function freshJourney() { return { bosses: {}, seen: {}, arrived: null, finaleSeen: false }; }
+  function cleanJourney(j) {
+    var f = freshJourney();
+    if (!j || typeof j !== "object") return f;
+    if (j.bosses && typeof j.bosses === "object") Object.keys(j.bosses).forEach(function (k) {
+      var b = j.bosses[k]; if (!b || typeof b !== "object") return;
+      f.bosses[k] = {
+        attempts: Array.isArray(b.attempts) ? b.attempts.filter(function (a) { return a && typeof a.start === "string"; }).map(function (a) { return { start: a.start, end: typeof a.end === "string" ? a.end : addDays(a.start, 6) }; }) : [],
+        defeated: typeof b.defeated === "string" ? b.defeated : null,
+        loot: typeof b.loot === "string" ? b.loot : null
+      };
+    });
+    if (j.seen && typeof j.seen === "object") f.seen = j.seen;
+    f.arrived = j.arrived && typeof j.arrived === "object" ? j.arrived : null;
+    f.finaleSeen = !!j.finaleSeen;
+    return f;
+  }
+
+  /* Replay the log history in time order to get cumulative journey XP after each log.
+     Drain is ignored here on purpose. */
+  function journeyTimeline() {
+    var logs = S.logs.slice().sort(function (a, b) { return a.ts - b.ts; });
+    var cum = 0;
+    return logs.map(function (l) {
+      var xp = 0; STAT_IDS.forEach(function (s) { xp += l.gains[s] || 0; });
+      cum += xp;
+      return { log: l, xp: xp, cum: cum };
+    });
+  }
+
+  /* Boss rules:
+     - A region's guardian is reached when journey XP >= bossAt AND the previous guardian is beaten.
+     - Each attempt lasts 7 days starting the day the guardian is reached (or the day it returns).
+     - Damage = XP of actions logged on days within the attempt (the action that reaches it counts).
+     - HP 0 within the 7 days: beaten, drops rare/epic loot, next region opens.
+     - Otherwise it escapes at the end of day 7 and returns the next Monday, fully healed. */
+  function computeJourney(todayKey) {
+    var J = S.journey;
+    var events = [], changed = false;
+    var tl = journeyTimeline();
+    var journeyXp = tl.length ? tl[tl.length - 1].cum : 0;
+    function reachDay(threshold, afterDay) {
+      /* first day on which cumulative XP reached threshold, not before afterDay (previous boss defeat) */
+      for (var i = 0; i < tl.length; i++) {
+        if (tl[i].cum >= threshold) { var d = tl[i].log.day; return (afterDay && d < afterDay) ? afterDay : d; }
+      }
+      return null;
+    }
+    var current = 0, prevDefeat = null, finished = true;
+    var regionStates = [];
+    for (var r = 0; r < REGIONS.length; r++) {
+      var R = REGIONS[r];
+      var open = r === 0 || !!(J.bosses[r - 1] && J.bosses[r - 1].defeated);
+      var bs = J.bosses[r] || (J.bosses[r] = { attempts: [], defeated: null, loot: null });
+      var st = { open: open, reached: false, status: "locked", hp: R.hp, maxHp: R.hp, attempt: null, daysLeft: null, returns: null, defeated: bs.defeated };
+      if (open) {
+        var rd = journeyXp >= R.bossAt ? reachDay(R.bossAt, prevDefeat) : null;
+        if (rd) {
+          st.reached = true;
+          if (!bs.attempts.length) {
+            /* reached before this feature existed (e.g. migrated save): the first attempt starts today */
+            var st0 = dayDiff(rd, todayKey) > 6 ? todayKey : rd;
+            bs.attempts.push({ start: st0, end: addDays(st0, 6) }); changed = true;
+          }
+          /* walk attempts */
+          var ai = 0, guard = 0;
+          while (guard++ < 500) {
+            var at = bs.attempts[ai];
+            var dmg = 0;
+            tl.forEach(function (e) { if (e.log.day >= at.start && e.log.day <= at.end) dmg += e.xp; });
+            var hp = Math.max(0, R.hp - dmg);
+            if (bs.defeated && bs.defeated >= at.start && bs.defeated <= at.end) { st.status = "beaten"; st.hp = 0; st.attempt = at; break; }
+            if (hp <= 0 && todayKey >= at.start) {
+              /* defeat day = day the damage crossed HP */
+              var run = 0, dd = at.end;
+              for (var k = 0; k < tl.length; k++) { if (tl[k].log.day >= at.start && tl[k].log.day <= at.end) { run += tl[k].xp; if (run >= R.hp) { dd = tl[k].log.day; break; } } }
+              if (dd > todayKey) dd = todayKey;
+              bs.defeated = dd; changed = true;
+              var it = rollBossLoot(R.id);
+              var inv = { uid: uid("it"), itemId: it.id, day: dd, from: "boss_" + R.id };
+              S.inventory.push(inv); bs.loot = inv.uid;
+              events.push({ type: "boss", region: r, item: it });
+              st.status = "beaten"; st.hp = 0; st.attempt = at; st.defeated = bs.defeated; break;
+            }
+            if (todayKey <= at.end) { st.status = todayKey < at.start ? "waiting" : "fighting"; st.hp = hp; st.attempt = at; st.daysLeft = dayDiff(todayKey, at.end) + 1; if (todayKey < at.start) st.returns = at.start; break; }
+            /* escaped */
+            var ret = addDays(weekStart(at.end), 7);
+            if (!bs.attempts[ai + 1]) { bs.attempts.push({ start: ret, end: addDays(ret, 6) }); changed = true; }
+            ai++;
+          }
+        } else st.status = "open";
+      }
+      regionStates.push(st);
+      if (open && st.status !== "beaten" && finished) { current = r; finished = false; }
+      if (st.status === "beaten") prevDefeat = bs.defeated; else if (finished) { /* */ }
+      if (!open) break;
+    }
+    if (finished) current = REGIONS.length - 1;
+    var allBeaten = REGIONS.every(function (R, i) { return J.bosses[i] && J.bosses[i].defeated; });
+
+    /* position: XP along the path, held at the current guardian until it is beaten */
+    var cur = REGIONS[current];
+    var pos = journeyXp;
+    if (!allBeaten && pos > cur.bossAt) pos = cur.bossAt;
+    if (pos > JOURNEY_END_XP) pos = JOURNEY_END_XP;
+
+    /* chapters unlocked */
+    var chapters = [];
+    REGIONS.forEach(function (R, ri) {
+      R.chapters.forEach(function (c, ci) {
+        var id = R.id + "_" + ci;
+        var unlocked = regionStates[ri] && regionStates[ri].open && journeyXp >= c.at;
+        chapters.push({ id: id, region: ri, idx: ci, at: c.at, title: c.title, lines: c.lines, unlocked: !!unlocked, seen: !!J.seen[id] });
+      });
+    });
+    return { xp: journeyXp, pos: pos, current: current, regions: regionStates, chapters: chapters, allBeaten: allBeaten, events: events, changed: changed };
+  }
+  function rollBossLoot(seedStr) {
+    var r = rng(hashStr("boss" + seedStr + S.inventory.length));
+    var rar = r() < 0.65 ? "rare" : "epic";
+    var pool = ITEMS.filter(function (it) { return it.rarity === rar; });
+    var owned = {}; S.inventory.forEach(function (i) { owned[i.itemId] = true; });
+    var fresh = pool.filter(function (it) { return !owned[it.id]; });
+    if (fresh.length) pool = fresh;
+    return pool[Math.floor(r() * pool.length)];
+  }
+  function storyLines(lines) { return lines.map(function (t) { return t.replace(/\{hero\}/g, S.heroName); }); }
+
   /* Side quests: 3 per week (Mon-Sun), deterministic per week. Completion checked from logs; loot
      is granted once and recorded in S.side.weeks[week]. */
   function ensureSideWeek(wk) {
     var changed = false;
     if (!S.side.weeks[wk]) {
       var r = rng(hashStr("side" + wk));
-      var pool = SIDE_POOL.slice();
-      /* prefer quests whose actions still exist */
-      var alive = {}; S.actions.forEach(function (a) { if (!a.archived) alive[a.id] = true; });
-      var pref = pool.filter(function (q) { return q.actions.some(function (a) { return alive[a]; }); });
-      if (pref.length >= 3) pool = pref;
+      var pool;
+      if (S.side2) {
+        /* one quest per stat at most */
+        pool = SIDE_POOL_V2.slice();
+      } else {
+        pool = SIDE_POOL.slice();
+        /* prefer quests whose actions still exist */
+        var alive = {}; S.actions.forEach(function (a) { if (!a.archived) alive[a.id] = true; });
+        var pref = pool.filter(function (q) { return q.actions.some(function (a) { return alive[a]; }); });
+        if (pref.length >= 3) pool = pref;
+      }
       var pick = [];
-      while (pick.length < 3 && pool.length) { pick.push(pool.splice(Math.floor(r() * pool.length), 1)[0].id); }
+      var usedStats = {};
+      while (pick.length < 3 && pool.length) {
+        var cand = pool.splice(Math.floor(r() * pool.length), 1)[0];
+        if (cand.stat && usedStats[cand.stat]) continue;
+        if (cand.stat) usedStats[cand.stat] = true;
+        pick.push(cand.id);
+      }
       S.side.weeks[wk] = { quests: pick.map(function (id) { return { id: id, done: false, loot: null }; }) };
       changed = true;
     }
@@ -336,6 +627,10 @@
   function sideProgress(q, wk) {
     var def = sideDef(q.id); if (!def) return { n: 0, target: 1 };
     var end = addDays(wk, 6), set = {}, n = 0;
+    if (def.stat) {
+      S.logs.forEach(function (l) { if (l.day >= wk && l.day <= end) n += l.gains[def.stat] || 0; });
+      return { n: Math.round(n * 10) / 10, target: def.target };
+    }
     S.logs.forEach(function (l) {
       if (l.day < wk || l.day > end) return;
       if (def.actions.indexOf(l.actionId) < 0) return;
@@ -423,7 +718,10 @@
     G.newTitles = newTitles;
     var loot = checkSide(G.week, tk);
     G.loot = loot;
-    if (changed || newTitles.length || loot.length) save();
+    var jr = computeJourney(tk);
+    G.journey = jr;
+    G.journeyEvents = jr.events;
+    if (changed || newTitles.length || loot.length || jr.changed) save();
     return G;
   }
 
@@ -626,6 +924,179 @@
     return spriteSVG(o);
   }
 
+
+  /* ---------------- journey map + screen ---------------- */
+  var MAP_W = 300, MAP_H = 760;
+  /* path control points from Gullwick (bottom) to Lanternwatch (top) */
+  var PATH_PTS = [[70, 712], [150, 672], [222, 624], [170, 576], [84, 540], [70, 492], [140, 452], [226, 414], [190, 366], [96, 330], [80, 282], [160, 246], [228, 206], [170, 160], [120, 118], [150, 62]];
+  function pathD() { return "M" + PATH_PTS.map(function (p) { return p[0] + " " + p[1]; }).join(" L"); }
+  function mapSVG() {
+    var JR = G.journey;
+    var svg = '<svg class="map" viewBox="0 0 ' + MAP_W + " " + MAP_H + '" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="World map">';
+    /* sea */
+    svg += '<rect width="' + MAP_W + '" height="' + MAP_H + '" fill="#0b2a5a"/>';
+    for (var wy = 8; wy < MAP_H; wy += 22) for (var wx = (wy / 22) % 2 ? 6 : 16; wx < MAP_W; wx += 28) svg += '<rect x="' + wx + '" y="' + wy + '" width="8" height="2" fill="#17407e"/>';
+    /* land masses */
+    svg += '<path d="M0 760 L0 640 Q40 600 90 640 T200 650 T300 620 L300 760 Z" fill="#3f7a45"/>'; /* village coast */
+    svg += '<path d="M0 640 Q30 560 0 500 L0 470 L300 470 L300 560 Q250 520 210 560 T120 560 T0 600 Z" fill="#245c38"/>';
+    svg += '<rect x="0" y="440" width="300" height="180" fill="#245c38" opacity="0.0"/>';
+    /* pines */
+    var pines = [[20, 600], [40, 560], [250, 600], [270, 540], [30, 520], [260, 500], [120, 600], [200, 590], [50, 470], [240, 460]];
+    pines.forEach(function (t) { svg += '<polygon points="' + t[0] + "," + (t[1] - 22) + " " + (t[0] - 9) + "," + t[1] + " " + (t[0] + 9) + "," + t[1] + '" fill="#143d27"/><rect x="' + (t[0] - 1) + '" y="' + t[1] + '" width="3" height="5" fill="#4a2f1e"/>'; });
+    /* harbor city */
+    svg += '<path d="M0 470 L300 470 L300 380 Q240 400 180 380 T60 390 T0 380 Z" fill="#5d6a55"/>';
+    svg += '<rect x="0" y="372" width="300" height="30" fill="#1d4f86"/>';
+    [[30, 420, "#b5563f"], [58, 412, "#d8c38a"], [86, 424, "#8d6aa8"], [200, 418, "#c9a15a"], [232, 410, "#b5563f"], [262, 422, "#d8c38a"]].forEach(function (b) {
+      svg += '<rect x="' + b[0] + '" y="' + b[1] + '" width="20" height="' + (452 - b[1]) + '" fill="' + b[2] + '"/><polygon points="' + (b[0] - 2) + "," + b[1] + " " + (b[0] + 10) + "," + (b[1] - 10) + " " + (b[0] + 22) + "," + b[1] + '" fill="#3a2a3a"/>';
+    });
+    for (var mx = 20; mx < 300; mx += 40) svg += '<rect x="' + mx + '" y="384" width="2" height="14" fill="#5a3a22"/><polygon points="' + (mx + 2) + ",384 " + (mx + 2) + ",394 " + (mx + 12) + ",394\" fill=\"#eeeeee\"/>";
+    /* mountains */
+    svg += '<rect x="0" y="250" width="300" height="124" fill="#6d7386"/>';
+    [[40, 370, 70], [120, 372, 100], [210, 372, 80], [280, 372, 60]].forEach(function (m) {
+      svg += '<polygon points="' + (m[0] - m[2] / 2) + "," + m[1] + " " + m[0] + "," + (m[1] - m[2]) + " " + (m[0] + m[2] / 2) + "," + m[1] + '" fill="#8a90a6"/>';
+      svg += '<polygon points="' + (m[0] - m[2] * 0.15) + "," + (m[1] - m[2] * 0.7) + " " + m[0] + "," + (m[1] - m[2]) + " " + (m[0] + m[2] * 0.15) + "," + (m[1] - m[2] * 0.7) + '" fill="#f2f6ff"/>';
+    });
+    /* frozen north */
+    svg += '<rect x="0" y="110" width="300" height="142" fill="#cfe6f5"/>';
+    for (var fy = 122; fy < 250; fy += 26) for (var fx = (fy / 26) % 2 ? 10 : 30; fx < 300; fx += 46) svg += '<rect x="' + fx + '" y="' + fy + '" width="14" height="3" fill="#a9cbe4"/>';
+    svg += '<polygon points="20,250 50,200 80,250" fill="#eaf6ff"/><polygon points="230,250 260,190 290,250" fill="#eaf6ff"/>';
+    /* aurora */
+    svg += '<path d="M0 130 Q75 110 150 128 T300 120" stroke="#7CF5D0" stroke-width="4" fill="none" opacity="0.45"/>';
+    /* headland + lighthouse */
+    svg += '<path d="M0 110 L300 110 L300 0 L0 0 Z" fill="#0b2a5a"/>';
+    svg += '<path d="M70 110 Q90 40 150 36 Q215 40 235 110 Z" fill="#6b7280"/>';
+    svg += '<rect x="138" y="40" width="24" height="56" fill="#f4f1e8"/><rect x="138" y="52" width="24" height="8" fill="#c0392b"/><rect x="138" y="74" width="24" height="8" fill="#c0392b"/>';
+    svg += '<rect x="140" y="30" width="20" height="10" fill="#ffe27a"/><polygon points="138,30 150,20 162,30" fill="#3a2a3a"/>';
+    svg += '<polygon points="140,34 60,20 60,48" fill="#ffe27a" opacity="0.25"/><polygon points="160,34 240,20 240,48" fill="#ffe27a" opacity="0.25"/>';
+    /* village houses + boats */
+    [[24, 690, "#c0392b"], [52, 700, "#d8c38a"], [230, 694, "#3e6bb5"]].forEach(function (b) {
+      svg += '<rect x="' + b[0] + '" y="' + b[1] + '" width="22" height="18" fill="' + b[2] + '"/><polygon points="' + (b[0] - 2) + "," + b[1] + " " + (b[0] + 11) + "," + (b[1] - 10) + " " + (b[0] + 24) + "," + b[1] + '" fill="#3a2a3a"/>';
+    });
+    svg += '<polygon points="262,736 292,736 286,744 268,744" fill="#7a4a2a"/><rect x="276" y="722" width="2" height="14" fill="#eee"/>';
+    /* path */
+    svg += '<path d="' + pathD() + '" stroke="#2a1d10" stroke-width="8" fill="none" stroke-linejoin="round"/>';
+    svg += '<path id="jpath" d="' + pathD() + '" stroke="#e6c98a" stroke-width="5" fill="none" stroke-dasharray="6 4" stroke-linejoin="round"/>';
+    svg += "</svg>";
+    return svg;
+  }
+  function renderJourney() {
+    var JR = G.journey;
+    var curR = REGIONS[JR.current];
+    var curS = JR.regions[JR.current];
+    var mapBox = h("div", { class: "mapbox", html: mapSVG() });
+    var mapWin = h("section", { class: "win jmap" }, [
+      h("h2", { class: "wtitle", text: "Journey" }),
+      h("p", { class: "muted small", text: JR.allBeaten ? "The coast is open. Your ship and charter are yours." : "Now: " + curR.name + " · " + curR.sub + " · journey XP " + fmtNum(JR.xp) }),
+      mapBox
+    ]);
+    /* markers + hero placed after layout using path length */
+    setTimeout(function () { placeMapMarkers(mapBox); }, 0);
+
+    var bossWin = null;
+    if (!JR.allBeaten) {
+      var statusTxt = "";
+      if (curS.status === "fighting") statusTxt = "Fighting · " + curS.daysLeft + " day" + (curS.daysLeft === 1 ? "" : "s") + " left";
+      else if (curS.status === "waiting") statusTxt = "Returns " + fmtDay(curS.returns);
+      else statusTxt = "Ahead · guardian waits at " + fmtNum(curR.bossAt) + " XP";
+      bossWin = h("section", { class: "win boss" }, [
+        h("h2", { class: "wtitle", text: "Guardian: " + curR.boss }),
+        h("div", { class: "xphead" }, [h("span", { text: "HP" }), h("span", { text: fmtNum(curS.status === "open" ? curR.hp : curS.hp) + " / " + curR.hp })]),
+        h("div", { html: bar((curS.status === "open" ? curR.hp : curS.hp) / curR.hp, "#F0645A", "hp") }),
+        h("p", { class: "muted small", text: statusTxt + ". Every action you log deals damage equal to its XP. Beat it within 7 days to open the next region." })
+      ]);
+    } else {
+      bossWin = h("section", { class: "win" }, [h("h2", { class: "wtitle", text: "Journey complete" }), h("p", { text: "Every guardian has fallen. The lighthouse lamp burns for your ship." })]);
+    }
+    var chapWin = h("section", { class: "win" }, [
+      h("h2", { class: "wtitle", text: "Story" }),
+      h("div", { class: "chapters" }, REGIONS.map(function (R, ri) {
+        var rs = JR.regions[ri] || { open: false };
+        var chs = JR.chapters.filter(function (c) { return c.region === ri; });
+        return h("div", { class: "region" + (rs.open ? "" : " locked") }, [
+          h("div", { class: "rname", text: (rs.open ? "" : "🔒 ") + R.name + " · " + R.sub + (rs.defeated ? "  ✔" : "") }),
+          h("div", { class: "clist" }, chs.map(function (c) {
+            return h("button", { class: "chap" + (c.unlocked ? "" : " locked"), type: "button", "data-chap": c.id, disabled: !c.unlocked, onclick: function () { showScene(c, true); } }, [
+              h("span", { text: (c.unlocked ? "▸ " : "· ") + (c.unlocked ? c.title : "???") }),
+              h("span", { class: "muted small", text: fmtNum(c.at) + " XP" })
+            ]);
+          })),
+          h("div", { class: "muted small", text: "Guardian: " + R.boss + " at " + fmtNum(R.bossAt) + " XP" + (rs.defeated ? " · beaten " + fmtDay(rs.defeated) : "") })
+        ]);
+      }))
+    ]);
+    return [mapWin, bossWin, chapWin];
+  }
+  function placeMapMarkers(mapBox) {
+    var svg = mapBox.querySelector("svg"); if (!svg) return;
+    var path = svg.querySelector("#jpath"); if (!path) return;
+    var len = path.getTotalLength();
+    var JR = G.journey;
+    function at(xp) { var f = Math.max(0, Math.min(1, xp / JOURNEY_END_XP)); return path.getPointAtLength(f * len); }
+    var ns = "http://www.w3.org/2000/svg";
+    REGIONS.forEach(function (R, ri) {
+      var rs = JR.regions[ri] || {};
+      var p = at(R.bossAt);
+      var g = document.createElementNS(ns, "g");
+      var c = document.createElementNS(ns, "rect");
+      c.setAttribute("x", p.x - 6); c.setAttribute("y", p.y - 6); c.setAttribute("width", 12); c.setAttribute("height", 12);
+      c.setAttribute("fill", rs.defeated ? "#5EE09A" : rs.status === "fighting" ? "#F0645A" : "#8d97cc");
+      c.setAttribute("stroke", "#0b0b1a"); c.setAttribute("stroke-width", "2");
+      c.setAttribute("transform", "rotate(45 " + p.x + " " + p.y + ")");
+      g.appendChild(c);
+      var t = document.createElementNS(ns, "text");
+      var right = p.x < MAP_W / 2;
+      t.setAttribute("x", right ? p.x + 12 : p.x - 12); t.setAttribute("y", p.y + 4);
+      t.setAttribute("text-anchor", right ? "start" : "end");
+      t.setAttribute("font-size", "12"); t.setAttribute("fill", "#ffffff"); t.setAttribute("stroke", "#06082a"); t.setAttribute("stroke-width", "3"); t.setAttribute("paint-order", "stroke");
+      t.textContent = R.name;
+      g.appendChild(t);
+      svg.appendChild(g);
+    });
+    /* region start labels omitted; hero marker */
+    var hp = at(JR.pos);
+    var fo = document.createElementNS(ns, "g");
+    fo.setAttribute("class", "maphero");
+    fo.setAttribute("transform", "translate(" + (hp.x - 13) + " " + (hp.y - 30) + ")");
+    var inner = document.createElementNS(ns, "svg");
+    inner.setAttribute("width", "26"); inner.setAttribute("height", "28");
+    inner.setAttribute("viewBox", "0 0 26 28");
+    var tmp = document.createElement("div"); tmp.innerHTML = heroSprite();
+    var src = tmp.querySelector("svg");
+    inner.innerHTML = src ? src.innerHTML : "";
+    fo.appendChild(inner);
+    svg.appendChild(fo);
+  }
+
+  /* story dialog scene */
+  function showScene(ch, manual) {
+    var ov = $("#overlay");
+    if (!manual) { /* queued */ } else ov.innerHTML = "";
+    var R = REGIONS[ch.region];
+    var lines = storyLines(ch.lines);
+    var i = 0;
+    var textEl = h("div", { class: "scene-text" });
+    var next = h("span", { class: "scene-next", text: "▼" });
+    var box = h("div", { class: "win dialog scene" }, [
+      h("div", { class: "dhead", text: R.name + " · " + ch.title }),
+      textEl, next
+    ]);
+    var wrap = h("div", { class: "ov sceneov" }, [box]);
+    function show() { textEl.textContent = lines[i]; next.textContent = i < lines.length - 1 ? "▼" : "▶ close"; }
+    wrap.addEventListener("click", function () {
+      if (i < lines.length - 1) { i++; show(); }
+      else {
+        S.journey.seen[ch.id] = true; save();
+        ov.innerHTML = "";
+        if (!manual) nextEvent();
+      }
+    });
+    show();
+    ov.appendChild(wrap);
+  }
+  function unseenChapters() {
+    return G.journey.chapters.filter(function (c) { return c.unlocked && !c.seen; });
+  }
+
   /* ---------------- rendering ---------------- */
   var view = "hero";
   var statsRange = 7;
@@ -636,7 +1107,7 @@
   }
 
   function renderTabs() {
-    var tabs = [["hero", "Hero"], ["log", "Actions"], ["stats", "Stats"], ["gear", "Gear"], ["edit", "Edit"]];
+    var tabs = [["hero", "Hero"], ["log", "Actions"], ["journey", "Journey"], ["stats", "Stats"], ["gear", "Gear"], ["edit", "Edit"]];
     return h("nav", { class: "tabs" }, tabs.map(function (t) {
       return h("button", { class: "tab" + (view === t[0] ? " on" : ""), type: "button", "data-view": t[0], onclick: function () { view = t[0]; editingAction = null; render(); window.scrollTo(0, 0); } }, [t[1]]);
     }));
@@ -1027,7 +1498,7 @@
     app.innerHTML = "";
     app.appendChild(h("header", {}, [h("h1", { text: "GAMIFY" }), h("span", { class: "hday", text: fmtDay(G.today) })]));
     app.appendChild(renderTabs());
-    var parts = view === "hero" ? renderHero() : view === "log" ? renderLog() : view === "stats" ? renderStats() : view === "gear" ? renderGear() : renderEdit();
+    var parts = view === "hero" ? renderHero() : view === "log" ? renderLog() : view === "stats" ? renderStats() : view === "gear" ? renderGear() : view === "journey" ? renderJourney() : renderEdit();
     parts.forEach(function (p) { app.appendChild(p); });
   }
 
@@ -1080,6 +1551,8 @@
     STAT_IDS.forEach(function (s) { var L = levelInfo(G.stats[s].xp).level; if (L > before.stats[s]) evs.push({ type: "stat", stat: s, to: L }); });
     G.newTitles.forEach(function (t) { evs.push({ type: "title", title: t }); });
     (G.loot || []).forEach(function (l) { evs.push(l); });
+    (G.journeyEvents || []).forEach(function (b) { evs.push(b); });
+    unseenChapters().forEach(function (c) { evs.push({ type: "scene", chap: c }); });
     queue = queue.concat(evs);
     S.seenLevel = G.hero.level; S.seenTier = G.tier.tier; save();
     if (!$("#overlay").firstChild) nextEvent();
@@ -1092,6 +1565,11 @@
     if (e.type === "level") return showLevelUp(e);
     if (e.type === "stat") { toast(e.stat + " reached Lv " + e.to + "!", 2000); setTimeout(nextEvent, 600); return; }
     if (e.type === "title") return showBox("🏆 Title earned", "〈 " + e.title.name + " 〉", e.title.desc + ". Equip it from Stats.");
+    if (e.type === "scene") return showScene(e.chap, false);
+    if (e.type === "boss") {
+      var nb = REGIONS[e.region + 1];
+      return showBox("⚔ Guardian beaten!", REGIONS[e.region].boss, "Loot: " + e.item.name + " (" + RARITY[e.item.rarity].name + "). " + (nb ? nb.name + " is open." : "The charter is yours."), RARITY[e.item.rarity].color);
+    }
     if (e.type === "loot") return showBox("🎁 Side quest complete!", e.item.name, (e.quest ? e.quest.name + " · " : "") + itemLine(e.item) + ". Equip it in Gear.", RARITY[e.item.rarity].color);
   }
   function showBox(head, big, sub, color) {
@@ -1130,6 +1608,10 @@
   /* ---------------- boot ---------------- */
   S = load();
   render();
+  (function () {
+    var evs = unseenChapters().map(function (c) { return { type: "scene", chap: c }; });
+    if (evs.length) { queue = queue.concat(evs); nextEvent(); }
+  })();
   /* if the app was closed when a level-up happened elsewhere? nothing; just sync seen */
   if (G.hero.level !== S.seenLevel || G.tier.tier !== S.seenTier) { S.seenLevel = G.hero.level; S.seenTier = G.tier.tier; save(); }
 
